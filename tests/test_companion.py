@@ -13,7 +13,7 @@ from defusedxml import ElementTree as DET
 
 from calderabridge.companion import TimelineSubscribers, create_app, resources_xml
 
-from .test_player import play_params
+from .test_player import from_phone, play_params
 
 
 @pytest.fixture
@@ -162,6 +162,19 @@ async def test_transport_commands_over_http(client, player, fake_sonos, fake_ple
 
     assert (await client.get("/player/playback/stop")).status == 200
     assert fake_sonos.transport_state == "STOPPED"
+
+
+async def test_a_command_brings_a_fresh_token(client, player, fake_plex):
+    await client.get("/player/playback/playMedia", params=play_params(fake_plex))
+
+    await client.get("/player/playback/pause", headers=from_phone("tok-456"))
+    assert player.server.token == "tok-456"
+
+    await client.get("/player/playback/play", params=from_phone("tok-789"))
+    assert player.server.token == "tok-789"
+
+    await client.get("/player/playback/pause", headers=from_phone("tok-x", client="tablet-2"))
+    assert player.server.token == "tok-789"
 
 
 async def test_seek_and_volume_over_http(client, fake_sonos, fake_plex):

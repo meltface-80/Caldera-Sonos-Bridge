@@ -10,6 +10,12 @@ from calderabridge.player import QUEUE_WINDOW, RoomPlayer
 
 from .conftest import StubTopology
 
+PHONE = "phone-1"
+
+
+def from_phone(token, client=PHONE):
+    return {"X-Plex-Token": token, "X-Plex-Client-Identifier": client}
+
 
 def play_params(fake_plex, **extra):
     server = fake_plex.server()
@@ -19,6 +25,7 @@ def play_params(fake_plex, **extra):
         "port": str(server.port),
         "protocol": "http",
         "token": server.token,
+        "X-Plex-Client-Identifier": PHONE,
         "containerKey": "/playQueues/4823?own=1",
         "offset": "0",
     }
@@ -239,6 +246,93 @@ async def test_refresh_reports_progress_to_plex(player, fake_sonos, fake_plex):
     assert fake_plex.timelines
     assert fake_plex.timelines[-1]["state"] == "playing"
     assert fake_plex.timelines[-1]["ratingKey"] == "101"
+
+
+def stopped_reports(fake_plex):
+    return [t for t in fake_plex.timelines if t["state"] == "stopped"]
+
+
+async def test_a_stopped_room_is_reported_once(player, fake_sonos, fake_plex):
+    await player.play_media(play_params(fake_plex))
+    await player.stop()
+    for _ in range(5):
+        player._last_report = 0.0  # as if minutes had passed between polls
+        await player.refresh()
+
+    assert len(stopped_reports(fake_plex)) == 1
+
+
+async def test_a_refused_token_pauses_reports_until_a_new_one(
+    player, fake_sonos, fake_plex
+):
+    fake_plex.refused_tokens = {"tok-123"}
+    await player.play_media(play_params(fake_plex))
+    await player.refresh()
+    refused = len(fake_plex.timelines)
+    assert refused >= 1
+
+    for _ in range(5):
+        player._last_report = 0.0
+        await player.refresh()
+    assert len(fake_plex.timelines) == refused  # nothing more after the 401
+
+    player.adopt_token({}, from_phone("tok-456"))
+    player._last_report = 0.0
+    await player.refresh()
+    assert fake_plex.timelines[-1]["X-Plex-Token"] == "tok-456"
+    assert player.server.token == "tok-456"
+
+
+async def test_a_new_token_reaches_the_speaker_queue_too(player, fake_sonos, fake_plex):
+    fake_plex.tracks = 40
+    await player.play_media(play_params(fake_plex))
+    player.adopt_token(from_phone("tok-456"))
+    for _ in range(8):
+        fake_sonos.advance()
+    await player.refresh()
+
+    assert "X-Plex-Token=tok-456" in fake_sonos.queue_uris()[-1]
+
+
+async def test_another_controllers_token_is_not_kept(player, fake_plex):
+    await player.play_media(play_params(fake_plex))
+    player.adopt_token({}, from_phone("tok-other", client="someone-elses-phone"))
+    assert player.server.token == "tok-123"
+
+
+async def test_a_token_that_arrives_during_a_refused_report_is_kept(
+    player, fake_sonos, fake_plex
+):
+    fake_plex.refused_tokens = {"tok-123"}
+    await player.play_media(play_params(fake_plex))
+    fake_plex.during_timeline = lambda: player.adopt_token({}, from_phone("tok-456"))
+    player._last_report = 0.0
+    await player.refresh()
+    fake_plex.during_timeline = None
+
+    player._last_report = 0.0
+    await player.refresh()
+    assert fake_plex.timelines[-1]["X-Plex-Token"] == "tok-456"
+
+
+async def test_a_stopped_report_that_failed_is_sent_again(player, fake_sonos, fake_plex):
+    await player.play_media(play_params(fake_plex))
+    fake_plex.timeline_status = 503
+    await player.stop()
+    player._last_report = 0.0
+    await player.refresh()
+    fake_plex.timeline_status = 200
+    for _ in range(3):
+        player._last_report = 0.0
+        await player.refresh()
+
+    assert len(stopped_reports(fake_plex)) == 2  # the failed one, then one that landed
+
+
+async def test_no_token_leaves_the_current_one_alone(player, fake_plex):
+    await player.play_media(play_params(fake_plex))
+    player.adopt_token({}, {})
+    assert player.server.token == "tok-123"
 
 
 async def test_refresh_reads_volume_back(player, fake_sonos, fake_plex):

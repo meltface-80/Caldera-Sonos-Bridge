@@ -239,6 +239,12 @@ class FakePlex:
         #: The address this server claims for itself on /servers.
         self.servers_address = "127.0.0.1"
         self.queue_ok = True
+        #: Tokens the timeline endpoint answers 401 to, as for an expired one.
+        self.refused_tokens: set[str] = set()
+        #: Status the timeline endpoint answers with otherwise.
+        self.timeline_status = 200
+        #: Called while a timeline request is in flight, to stage a race.
+        self.during_timeline = None
         self.port = 0
         self._runner: web.AppRunner | None = None
 
@@ -310,6 +316,12 @@ class FakePlex:
 
     async def _timeline(self, request: web.Request) -> web.Response:
         self.timelines.append(dict(request.query))
+        if self.during_timeline is not None:
+            self.during_timeline()
+        if request.query.get("X-Plex-Token") in self.refused_tokens:
+            return web.Response(status=401, text="<html>401 Unauthorized</html>")
+        if self.timeline_status != 200:
+            return web.Response(status=self.timeline_status, text="busy")
         return web.Response(text="<MediaContainer/>", content_type="text/xml")
 
     async def _part(self, request: web.Request) -> web.Response:

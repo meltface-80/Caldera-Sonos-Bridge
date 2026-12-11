@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from dataclasses import replace
 from xml.sax.saxutils import quoteattr
 
 from . import didl
@@ -64,6 +65,28 @@ def _resolution(track: PlexTrack) -> str:
 def _hms(seconds: float) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+
+
+def controller_token(params: dict[str, str], headers: dict[str, str] | None = None) -> str:
+    """The server access token a controller sent with a command, or "".
+
+    Controllers are not consistent about where it rides: Plexamp puts it in the
+    query, others only in the header.
+    """
+    lowered = {k.lower(): v for k, v in (headers or {}).items()}
+    return (
+        params.get("token", "")
+        or params.get("X-Plex-Token", "")
+        or lowered.get("x-plex-token", "")
+    )
+
+
+def controller_id(params: dict[str, str], headers: dict[str, str] | None = None) -> str:
+    """The ``X-Plex-Client-Identifier`` of the controller sending a command, or ""."""
+    lowered = {k.lower(): v for k, v in (headers or {}).items()}
+    return lowered.get("x-plex-client-identifier", "") or params.get(
+        "X-Plex-Client-Identifier", ""
+    )
 
 
 class RoomPlayer:
@@ -114,6 +137,15 @@ class RoomPlayer:
         self._reported_state = ""
         self._reported_key = ""
         self._last_report = 0.0
+        #: Plex said 401 to a progress report.  The controller's token has
+        #: expired; nothing will be reported until a controller sends a new one.
+        self._token_refused = False
+        #: The stopped state has reached Plex; it is not repeated after that.
+        self._stopped_reported = False
+        #: The controller that started what is playing.  Only its later
+        #: commands may replace the token, so another user's command cannot
+        #: make this room report, or fetch, under their account.
+        self._controller = ""
         self._changed = asyncio.Event()
 
     # ------------------------------------------------------------------
@@ -186,14 +218,7 @@ class RoomPlayer:
         self, params: dict[str, str], headers: dict[str, str] | None = None
     ) -> None:
         """``/player/playback/playMedia`` - start something new."""
-        headers = {k.lower(): v for k, v in (headers or {}).items()}
-        # Controllers are not consistent about where the server's access token
-        # rides: Plexamp puts it in the query, others only in the header.
-        token = (
-            params.get("token", "")
-            or params.get("X-Plex-Token", "")
-            or headers.get("x-plex-token", "")
-        )
+        token = controller_token(params, headers)
         server = PlexServer(
             machine_identifier=params.get("machineIdentifier", ""),
             address=params.get("address", ""),
@@ -217,6 +242,8 @@ class RoomPlayer:
             # it: the answer decides the URLs the speaker will be given too.
             server = await self._plex.route(server)
             self.server = server
+            self._controller = controller_id(params, headers)
+            self._token_refused = False
             self.queue = await self._plex.play_queue(
                 server, container_key or item_key, self.machine_identifier
             )
@@ -255,6 +282,31 @@ class RoomPlayer:
                 self.queue.tracks[start].title,
             )
             await self._load_from(start, offset_ms)
+
+    def adopt_token(
+        self, params: dict[str, str], headers: dict[str, str] | None = None
+    ) -> None:
+        """Take the token a controller sent with a command other than playMedia.
+
+        The token that came with playMedia is short-lived, and a room can play
+        for days on one queue.  Every later command from the same controller
+        carries a current token, so keeping it means progress reports and
+        queue top-ups keep working instead of being refused for good once the
+        first one expires.  A command from any other controller is obeyed but
+        its token is not kept.
+        """
+        token = controller_token(params, headers)
+        sender = controller_id(params, headers)
+        if not (token and self.server.address and token != self.server.token):
+            return
+        if not self._controller or sender != self._controller:
+            LOGGER.debug(
+                "%s: a command from another controller; its token is not used",
+                self.zone.name,
+            )
+            return
+        self.server = replace(self.server, token=token)
+        self._token_refused = False
 
     async def refresh_queue(self, params: dict[str, str]) -> None:
         """``/player/playback/refreshPlayQueue`` - the queue changed under us."""
@@ -582,23 +634,40 @@ class RoomPlayer:
 
     async def _report(self) -> None:
         """Push progress to the Plex server, but only when it is worth pushing."""
-        if not self.server.usable or self.current is None:
+        if not self.server.usable or self.current is None or self._token_refused:
             return
         key = self.current.rating_key
         now = time.monotonic()
         changed = self.state != self._reported_state or key != self._reported_key
-        if not changed and now - self._last_report < 10.0:
+        if changed:
+            self._stopped_reported = False
+        # A stopped room is reported once Plex has taken it.  Repeating it every
+        # ten seconds for as long as the room sits idle tells Plex nothing new.
+        if not changed and (self._stopped_reported or now - self._last_report < 10.0):
             return
         self._reported_state, self._reported_key, self._last_report = self.state, key, now
+        server = self.server
+        status = 0
         with contextlib.suppress(Exception):
-            await self._plex.report_timeline(
-                self.server,
+            status = await self._plex.report_timeline(
+                server,
                 self.current,
                 self.state,
                 self.position_now_ms,
                 self.machine_identifier,
                 self.name,
                 self.queue,
+            )
+        if self.state == STATE_STOPPED and 200 <= status < 300:
+            self._stopped_reported = True
+        # Only if the token is still the one that was refused: a command may
+        # have brought a new one while this report was on its way.
+        if status == 401 and self.server.token == server.token:
+            self._token_refused = True
+            LOGGER.warning(
+                "%s: Plex refused the controller's token; progress reports are "
+                "paused until a controller sends a new one",
+                self.zone.name,
             )
 
     # ------------------------------------------------------------------

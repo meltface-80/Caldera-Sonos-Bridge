@@ -255,7 +255,9 @@ async def _dispatch(
 ) -> None:
     if command == "playMedia":
         await player.play_media(params, headers)
-    elif command == "play":
+        return
+    player.adopt_token(params, headers)
+    if command == "play":
         await player.play()
     elif command == "pause":
         await player.pause()
