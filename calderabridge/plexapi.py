@@ -547,6 +547,16 @@ class PlexClient:
             return False
 
     async def _get(self, url: str, headers: dict[str, str] | None = None) -> str | None:
+        return (await self._fetch(url, headers))[1]
+
+    async def _fetch(
+        self, url: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, str | None]:
+        """GET *url*: the HTTP status (0 if nothing answered) and the body if 200.
+
+        The status is returned rather than kept on the client, because rooms
+        share one client and their requests overlap.
+        """
         self.last_error = ""
         try:
             async with self._session.get(
@@ -564,12 +574,12 @@ class PlexClient:
                         _loggable_url(url),
                         body.strip()[:200] or "(no body)",
                     )
-                    return None
-                return body
+                    return response.status, None
+                return response.status, body
         except (TimeoutError, aiohttp.ClientError, OSError) as exc:
             self.last_error = f"Plex is not reachable: {exc}"
             LOGGER.warning("Plex request failed (%s): %s", _loggable_url(url), exc)
-            return None
+            return 0, None
 
     # ------------------------------------------------------------------
     async def play_queue(
@@ -806,15 +816,16 @@ class PlexClient:
         client_id: str = "",
         player_name: str = "",
         queue: PlayQueue | None = None,
-    ) -> None:
+    ) -> int:
         """Tell the server where playback has reached.
 
         This is what drives "now playing" on the server, resume points, and
-        scrobbling.  A failure is not worth interrupting playback over, so it is
-        logged at debug and forgotten.
+        scrobbling.  A failure is not worth interrupting playback over.  Returns
+        the HTTP status, 0 if nothing answered, so the caller can tell a refused
+        token from a passing network fault.
         """
         if not server.usable or not track.rating_key:
-            return
+            return 0
         params: dict[str, object] = {
             "ratingKey": track.rating_key,
             "key": track.key or f"/library/metadata/{track.rating_key}",
@@ -831,4 +842,5 @@ class PlexClient:
             headers["X-Plex-Client-Identifier"] = client_id
         if player_name:
             headers["X-Plex-Device-Name"] = player_name
-        await self._get(server.url("/:/timeline", **params), headers)
+        status, _ = await self._fetch(server.url("/:/timeline", **params), headers)
+        return status
